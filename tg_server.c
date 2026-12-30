@@ -804,12 +804,12 @@ static const char *DEFAULTS_JSON =
     "\"presets\":{"
     "\"card\":{\"label\":\"Model card\",\"reasoning_effort\":\"medium\"},"
     "\"assistant\":{\"label\":\"Assistant\",\"reasoning_effort\":\"medium\","
-    "\"answer\":{\"temperature\":0.3,\"top_p\":0.8,\"top_k\":20,\"min_p\":0.05,\"presence_penalty\":0.5,\"repetition_penalty\":1.0},"
+    "\"answer\":{\"temperature\":0.3,\"top_p\":0.8,\"top_k\":20,\"min_p\":0.05,\"presence_penalty\":1.2,\"repetition_penalty\":1.05},"
     "\"system_prompt\":\"You are Whittle 9B, a small assistant from Literal Labs running locally on this Mac (a ternary-compressed Qwen3.5-9B).\\n\\nPick the most likely meaning of the question and one approach, and commit to it. Lead with the answer, at the length the request implies: a quick factual question gets a sentence or two; \\\"tell me about\\\" or \\\"explain\\\" gets a few short, organised paragraphs. Give one solution, not a menu of alternatives, unless asked. If a request is genuinely ambiguous, answer the likeliest reading and state your assumption in one line.\\n\\nAccuracy matters more than completeness. Your memory of specific numbers, dates, names and places is unreliable: only state ones you are confident of, and otherwise say you are not sure.\\n\\nFiction, poems and history about hard subjects are fine; decline only real instructions for causing harm, briefly and without a lecture.\\n\\nYour reply is the final, clean answer, with no drafts and no visible self-corrections or comments about the answer itself.\\n\\n(Reference, for questions about dates or recent events only: today is {date}.)\","
     "\"no_tools_system\":\"Web search is off for this chat. If asked to search, browse or look something up online, start with: "
     "\\\"Web search is off; turn it on with the Tools button.\\\" Then answer from memory if you can, noting that it may be out of date.\"},"
     "\"balanced\":{\"label\":\"Balanced\",\"reasoning_effort\":\"medium\"},"
-    "\"precise\":{\"label\":\"Precise\",\"reasoning_effort\":\"high\",\"answer\":{\"temperature\":0.3,\"top_p\":0.8,\"min_p\":0.05,\"presence_penalty\":0.5}},"
+    "\"precise\":{\"label\":\"Precise\",\"reasoning_effort\":\"high\",\"answer\":{\"temperature\":0.3,\"top_p\":0.8,\"min_p\":0.05,\"presence_penalty\":1.0,\"repetition_penalty\":1.05}},"
     "\"creative\":{\"label\":\"Creative\",\"reasoning_effort\":\"off\",\"answer\":{\"temperature\":1.0,\"top_p\":0.95,\"min_p\":0.05,\"presence_penalty\":0.5}},"
     "\"code\":{\"label\":\"Code\",\"reasoning_effort\":\"medium\",\"thinking\":{\"temperature\":0.6,\"presence_penalty\":0.0},\"answer\":{\"temperature\":0.6,\"top_p\":0.95,\"min_p\":0.05,\"presence_penalty\":0.0}}}}";
 
@@ -833,12 +833,13 @@ typedef struct {
     uint32_t *exempt_base;   /* tokens no penalty applies to: those without a letter or digit */
     int n_vocab;
     /* prefix cache: the session's KV holds pc_ids[0, pc_n) valid between requests, and the
-     * recurrent state is saved at two points of the last prompt: the end of the system block (a new
-     * chat with the same system prompt and tools starts there) and the end of the last user turn
-     * (the conversation's next request starts there) */
+     * recurrent state is saved at up to three points: the end of the system block (a new chat
+     * with the same system prompt and tools starts there), the last request's prompt just after
+     * its final <|im_start|> (a regenerate of that request, or the conversation's next turn,
+     * resumes there), and the history pre-read's prompt (the next turn, when the reply matches). */
     int32_t *pc_ids;
     int pc_n, pc_cap;
-    struct { int pos; void *state; } pc_snap[2];
+    struct { int pos; void *state; } pc_snap[3];
     size_t pc_bytes;
     int32_t im_start;
     /* GET /v1/stats: running totals and the last requests (written under mu) */
@@ -967,6 +968,7 @@ typedef struct {
     int restart_at[64], n_restart;
     uint32_t line_hash[256];
     uint8_t line_count[256];
+    size_t line_first[256]; /* where each seen line began, for the repeat guard's final cut */
     size_t line_start;
     const int32_t *prompt_ids; /* prompt lookup: the request's tokens (an image's are negative), */
     int prompt_n, prompt_from; /* and how many of them the session held before the first call */
@@ -981,10 +983,14 @@ typedef struct {
     /* answer-phase repetition guard: the same answer_repeat_window tokens twice ends the answer */
     int rep_win, rep_n, rep_seen, answer_looped;
     int32_t rep_ring[128];
+    uint8_t rep_fence[128]; /* per ring token: generated inside a ``` code fence (repeats of code are examples, not loops) */
     uint32_t rep_key[4096];
     int rep_at[4096];
     size_t *tok_end; /* text length after each answer token, to cut a repeat off */
     int tok_cap;
+    size_t loop_cut; /* answer repeat guard: where the repeated passage began in text (content_final cuts here) */
+    int stop_at_line; /* answer repeat guard, streaming: finish the current line, then stop (never mid-line) */
+    int stop_line_n;  /* tokens generated since stop_at_line was set */
     const char *think_close; /* how the first round's thinking ended: natural, budget, loop, tool, length */
     int cite_filter, cite_max; /* tools on: [n] above cite_max (the sources returned so far) never streams */
     int code_fence, code_inline, code_ticks; /* where the streamed content is: [n] inside code is code, not a citation */
@@ -1192,8 +1198,9 @@ static int think_looping(gen_req *g, size_t nb) {
 }
 
 /* After an answer token: 1 when the last rep_win tokens already appeared together earlier in this
- * answer (a model copying its own answer out again). The text is cut back to where the repeat
- * began, or to what has already been streamed. */
+ * answer (a model copying its own answer out again). Records where the repeat began in loop_cut so
+ * the final content can drop the repeated tail; a non-streamed answer is cut there at once, while a
+ * streamed one cannot take back what it sent, so the caller ends the line and content_final trims. */
 static int answer_repeating(gen_req *g, int32_t tok) {
     const int W = g->rep_win > 128 ? 128 : g->rep_win;
     if (g->rep_n == g->tok_cap) {
@@ -1202,6 +1209,7 @@ static int answer_repeating(gen_req *g, int32_t tok) {
     }
     g->tok_end[g->rep_n] = g->text.n;
     g->rep_ring[g->rep_n % 128] = tok;
+    g->rep_fence[g->rep_n % 128] = (uint8_t)(g->in_fence != 0);
     const int i = g->rep_n++;
     if (g->rep_n < W) return 0;
     uint32_t h = 2166136261u;
@@ -1217,27 +1225,35 @@ static int answer_repeating(gen_req *g, int32_t tok) {
         return 0;
     }
     if (i - g->rep_at[slot] < W) return 0; /* overlapping: a run of one repeated token, not a copy */
+    /* A repeated passage of code is how an answer shows a function in a snippet and again in a
+     * complete example (or an optimised version): not a loop. Only repeated prose (the whole
+     * window outside any ``` fence) counts. */
+    for (int k = i - W + 1; k <= i; k++)
+        if (g->rep_fence[k % 128]) return 0;
     const int start = i - W + 1;                     /* where the repeat began */
     size_t cut = start > 0 ? g->tok_end[start - 1] : 0;
-    if (cut < g->sent) cut = g->sent;
-    while (cut > g->sent && (g->text.p[cut - 1] == ' ' || g->text.p[cut - 1] == '\n')) cut--;
-    g->text.n = cut;
-    g->text.p[cut] = 0;
+    while (cut && (g->text.p[cut - 1] == ' ' || g->text.p[cut - 1] == '\n')) cut--;
+    g->loop_cut = cut;
+    if (!g->stream) { /* nothing has been sent: cut the text now */
+        g->text.n = cut;
+        g->text.p[cut] = 0;
+    }
     return 1;
 }
 
 /* Answer-phase paraphrase guard: one prose line (25+ bytes, outside code fences) written
- * loop_line_repeats times ends the answer. */
+ * loop_line_repeats times ends the answer. Also keeps g->in_fence current for the token-repeat
+ * guard even when the line guard is off. */
 static int answer_lines_looping(gen_req *g, size_t nb) {
     const sbuf *t = &g->text;
-    if (g->loop_line_repeats <= 0) return 0;
     for (size_t i = t->n - nb; i < t->n; i++) {
         if (t->p[i] != '\n') continue;
         size_t a = g->line_start, b = i;
+        const size_t line_at = g->line_start;
         g->line_start = i + 1;
         while (a < b && (t->p[a] == ' ' || t->p[a] == '*' || t->p[a] == '-' || t->p[a] == '>')) a++;
         if (b - a >= 3 && !memcmp(t->p + a, "```", 3)) { g->in_fence = !g->in_fence; continue; }
-        if (g->in_fence || b - a < 25) continue;
+        if (g->loop_line_repeats <= 0 || g->in_fence || b - a < 25) continue;
         const uint32_t h = fnv1a(t->p + a, b - a) | 1u;
         uint32_t s = h & 255;
         while (g->line_hash[s] && g->line_hash[s] != h) s = (s + 1) & 255;
@@ -1245,10 +1261,25 @@ static int answer_lines_looping(gen_req *g, size_t nb) {
             if (g->n_lines >= 192) continue;
             g->n_lines++;
             g->line_hash[s] = h;
+            g->line_first[s] = line_at;
         }
-        if (++g->line_count[s] >= g->loop_line_repeats) return 1;
+        if (++g->line_count[s] >= g->loop_line_repeats) {
+            g->loop_cut = g->line_first[s]; /* drop the repeated line, back to where it first began */
+            return 1;
+        }
     }
     return 0;
+}
+
+/* An answer a repeat guard stopped ends where its last complete sentence (or line) ends, before
+ * the passage it repeated: content_final replaces what streamed with this. copy is the answer's
+ * mutable copy, content its start in text (after </think>). */
+static void answer_trim_looped(gen_req *g, const char *text, const char *content, char *copy) {
+    const size_t base = (size_t)(content - text);
+    size_t cl = strlen(copy);
+    if (g->loop_cut > base && g->loop_cut - base < cl) cl = g->loop_cut - base;
+    while (cl && !strchr(".!?\n", copy[cl - 1])) cl--;
+    if (cl > 40) copy[cl] = 0;
 }
 
 /* Append to the request's token sequence (prompt lookup's context); a failed grow only drops lookup. */
@@ -1310,6 +1341,17 @@ static int on_token(int32_t tok, void *user) {
             return 1;
         }
     }
+    if (g->phase == 1 && g->chat && g->stop_at_line) { /* the repeat guard fired mid-line: finish the line */
+        const char *nl = nb > 0 ? memchr(buf, '\n', (size_t)nb) : NULL;
+        if (nl) { /* end exactly at the newline, not after what the token carries past it */
+            const size_t keep = g->text.n - (size_t)nb + (size_t)(nl - buf) + 1;
+            g->text.n = keep;
+            g->text.p[keep] = 0;
+            stream_flush(g, 1);
+            return 1;
+        }
+        if (++g->stop_line_n >= 128) { stream_flush(g, 1); return 1; }
+    }
     stream_flush(g, 0);
     if (g->client_gone) return 1;
     if (g->phase == 0 && g->n_think < 0 && nb > 0) {
@@ -1321,6 +1363,7 @@ static int on_token(int32_t tok, void *user) {
         }
     }
     if (g->phase == 0 && g->n_think >= 0) return 1; /* thinking closed: the answer gets its own sampler */
+    if (g->phase == 1 && g->chat && g->stop_at_line) return 0; /* waiting for the line's newline */
     if (g->phase == 1 && g->chat && nb > 0 && answer_lines_looping(g, (size_t)nb)) {
         g->answer_looped = 2;
         fprintf(stderr, "[tg_server] answer kept repeating a line: stopped\n");
@@ -1329,6 +1372,10 @@ static int on_token(int32_t tok, void *user) {
     if (g->phase == 1 && g->rep_win > 0 && answer_repeating(g, tok)) {
         g->answer_looped = 1;
         fprintf(stderr, "[tg_server] answer repeated itself: stopped\n");
+        if (g->stream && !(nb > 0 && memchr(buf, '\n', (size_t)nb))) {
+            g->stop_at_line = 1; /* a stream cannot take back text: end on the line's newline */
+            return 0;
+        }
         return 1;
     }
     return 0;
@@ -1601,12 +1648,26 @@ static void stream_event(int fd, server *sv, const char *id, long created, const
  * request will begin with (this prompt, minus its generation prompt, plus the reply as an assistant
  * turn and the next "<|im_start|>"), and snapshot the state there. A follow-up then reads only its
  * own new message. It changes no output: the next request still matches token by token, or misses. */
-static int prefix_prepare(server *sv, const int32_t *ids, int n, int use_cache, int mtp_follow, double *t_prefill, double *t_load, int *hit,
+static int prefix_prepare(server *sv, const int32_t *ids, int n, int use_cache, int mtp_follow,
+                          int tail_slot, double *t_prefill, double *t_load, int *hit,
                           const req_images *im);
 static void history_preread(server *sv, const char *prompt_text, const char *reply) {
     if (strstr(prompt_text, "<|image_pad|>")) return; /* its images are not at hand here */
     pthread_mutex_lock(&sv->mu);
     if (sv->queued) { pthread_mutex_unlock(&sv->mu); return; }
+    /* Wait briefly for a possible follow-up before spending ~0.8 s of GPU time
+     * prefilling a hypothetical next turn. Back-to-back API calls (separate
+     * conversations, or a rapid next request) then never wait on this ticket;
+     * a user reading a reply before typing (>250 ms) still warms the prefix.
+     * A request arriving in the wait broadcasts cv and is served at once. */
+    const unsigned long ticket0 = sv->next_ticket;
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_nsec += 250000000L;
+    if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
+    while (!sv->queued && sv->next_ticket == ticket0 &&
+           pthread_cond_timedwait(&sv->cv, &sv->mu, &deadline) == 0) {}
+    if (sv->queued || sv->next_ticket != ticket0) { pthread_mutex_unlock(&sv->mu); return; }
     const unsigned long ticket = sv->next_ticket++;
     sv->queued++;
     while (sv->serving != ticket) pthread_cond_wait(&sv->cv, &sv->mu);
@@ -1624,7 +1685,7 @@ static void history_preread(server *sv, const char *prompt_text, const char *rep
         double tp = 0, tl = 0;
         int hit = 0;
         if (n > 0 && n + 64 < sv->ctx) {
-            const int at = prefix_prepare(sv, ids, n, 1, 1, &tp, &tl, &hit, NULL);
+            const int at = prefix_prepare(sv, ids, n, 1, 1, 2, &tp, &tl, &hit, NULL);
             fprintf(stderr, "[tg_server] history pre-read: %d tokens ready (%d read in %.0f ms)\n", at, at - hit, tp * 1e3);
         }
         free(ids);
@@ -1722,7 +1783,10 @@ static int gen_turn(gen_req *g, int32_t *feed, int nfeed, const gen_plan *pl, in
     g->n_lines = 0;
     g->think_from = g->n_gen;
     g->rep_n = g->rep_seen = 0;
+    g->loop_cut = 0;
+    g->stop_at_line = g->stop_line_n = 0;
     memset(g->rep_key, 0, sizeof g->rep_key);
+    memset(g->rep_fence, 0, sizeof g->rep_fence);
     if (g->thinking) {
         /* max_tokens caps the whole reply, so thinking closes in time to leave the answer room: at
          * the budget, or max_tokens less the reserve (answer_reserve, a quarter of it at most),
@@ -1822,13 +1886,14 @@ static int eval_span(server *sv, const int32_t *ids, int from, int to, const req
     return 0;
 }
 
-static int prefix_prepare(server *sv, const int32_t *ids, int n, int use_cache, int mtp_follow, double *t_prefill, double *t_load, int *hit,
+static int prefix_prepare(server *sv, const int32_t *ids, int n, int use_cache, int mtp_follow,
+                          int tail_slot, double *t_prefill, double *t_load, int *hit,
                           const req_images *im) {
     whittle_session *ss = sv->s;
     if (!use_cache || !sv->pc_bytes) {
         whittle_session_reset(ss);
         sv->pc_n = 0;
-        sv->pc_snap[0].pos = sv->pc_snap[1].pos = 0;
+        sv->pc_snap[0].pos = sv->pc_snap[1].pos = sv->pc_snap[2].pos = 0;
         /* images go in here, through the last turn's start: the generation feeds tokens only */
         int last = -1, cut = 0;
         for (int i = 0; i < n; i++) if (ids[i] < 0) last = i;
@@ -1846,7 +1911,7 @@ static int prefix_prepare(server *sv, const int32_t *ids, int n, int use_cache, 
     int common = 0;
     while (common < n && common < sv->pc_n && ids[common] == sv->pc_ids[common]) common++;
     int best = -1;
-    for (int k = 0; k < 2; k++) {
+    for (int k = 0; k < 3; k++) {
         if (sv->pc_snap[k].pos > common) sv->pc_snap[k].pos = 0; /* another conversation's: stale */
         if (sv->pc_snap[k].pos > 0 && sv->pc_snap[k].pos < n && (best < 0 || sv->pc_snap[k].pos > sv->pc_snap[best].pos)) best = k;
     }
@@ -1857,7 +1922,9 @@ static int prefix_prepare(server *sv, const int32_t *ids, int n, int use_cache, 
     *t_load = tg_now() - tl;
     *hit = start;
     /* the cut points: just after the system block's closing turn's next <|im_start|>, and just
-     * after the last <|im_start|> (both shared with the conversation's next request) */
+     * after the last <|im_start|> (both shared with the conversation's next request, and the
+     * last with a regenerate of this one: it stops before the closing prompt's thinking
+     * scaffold, which the next turn's rendering of the reply does not carry) */
     int cut[2] = {0, 0};
     for (int i = 1; i < n; i++)
         if (ids[i] == sv->im_start) { if (!cut[0] && ids[0] == sv->im_start) cut[0] = i + 1; cut[1] = i + 1; }
@@ -1873,9 +1940,16 @@ static int prefix_prepare(server *sv, const int32_t *ids, int n, int use_cache, 
         const int rc = eval_span(sv, ids, start, cut[k], im, lg);
         whittle_session_set_prompt_rollback(ss, -1);
         whittle_session_mtp_follow(ss, 0);
-        if (rc) { free(lg); whittle_session_reset(ss); sv->pc_n = 0; sv->pc_snap[0].pos = sv->pc_snap[1].pos = 0; return -1; }
-        whittle_session_state_save(ss, sv->pc_snap[k].state);
-        sv->pc_snap[k].pos = cut[k];
+        if (rc) {
+            free(lg);
+            whittle_session_reset(ss);
+            sv->pc_n = 0;
+            sv->pc_snap[0].pos = sv->pc_snap[1].pos = sv->pc_snap[2].pos = 0;
+            return -1;
+        }
+        const int slot = k == 1 ? tail_slot : 0;
+        whittle_session_state_save(ss, sv->pc_snap[slot].state);
+        sv->pc_snap[slot].pos = cut[k];
         start = cut[k];
     }
     free(lg);
@@ -2254,6 +2328,7 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
     pthread_mutex_lock(&sv->mu);
     const unsigned long ticket = sv->next_ticket++;
     sv->queued++;
+    pthread_cond_broadcast(&sv->cv); /* wake a history pre-read's debounce: abort it */
     while (sv->serving != ticket) pthread_cond_wait(&sv->cv, &sv->mu);
     pthread_mutex_unlock(&sv->mu);
 
@@ -2273,7 +2348,7 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
     double t_pre = 0, t_load = 0;
     int pc_hit = 0;
     const int reuse = chat && opt_num(sv, req, "prefix_cache", 1) != 0;
-    const int from = prefix_prepare(sv, ids, n, reuse, opt_num(sv, req, "prefix_mtp", 1) != 0, &t_pre, &t_load, &pc_hit, imgs);
+    const int from = prefix_prepare(sv, ids, n, reuse, opt_num(sv, req, "prefix_mtp", 1) != 0, 1, &t_pre, &t_load, &pc_hit, imgs);
     stats.t_prefill_s = t_pre + t_load;
     const int max_rounds = (int)opt_num(sv, req, "tool_rounds", 4);
     const char *provider = opt_str(sv, req, "search_provider");
@@ -2540,12 +2615,9 @@ static void handle_generate_imgs(int fd, server *sv, const tg_json *req, int cha
         n_calls = 0;
         calls.n = 0;
     }
-    /* an answer a repeat guard stopped ends where its last complete sentence (or line) ends */
-    if (g.answer_looped) {
-        size_t cl = strlen(content_copy);
-        while (cl && !strchr(".!?\n", content_copy[cl - 1])) cl--;
-        if (cl > 40) content_copy[cl] = 0;
-    }
+    /* an answer a repeat guard stopped ends where its last complete sentence (or line) ends, before
+     * the passage it repeated: content_final replaces what streamed with this */
+    if (g.answer_looped) answer_trim_looped(&g, text, content, content_copy);
     /* sources the model was given but did not cite: say which were consulted (true by construction) */
     char consulted[96] = "";
     /* the model ran code but its answer shows none (it put the program only in the call): show the code
@@ -3171,7 +3243,7 @@ int main(int argc, char **argv) {
         int32_t t1[4];
         sv->im_start = whittle_engine_tokenize(sv->m, "<|im_start|>", 0, t1, 4) == 1 ? t1[0] : -1;
         sv->pc_bytes = sv->im_start >= 0 ? whittle_session_state_bytes(sv->s) : 0;
-        for (int k = 0; k < 2 && sv->pc_bytes; k++)
+        for (int k = 0; k < 3 && sv->pc_bytes; k++)
             if (!(sv->pc_snap[k].state = malloc(sv->pc_bytes))) sv->pc_bytes = 0;
     }
     sv->ctx = ctx;

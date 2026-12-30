@@ -38,9 +38,9 @@ The chat UI's presets are optional bundles of settings on top of the model card:
 | Preset | Thinking effort | Sampling |
 |---|---|---|
 | Model card (the default) | medium | the card's |
-| Assistant | medium | the answer at temperature 0.3, top_p 0.8, top_k 20, min_p 0.05, presence penalty 0.5, plus the Whittle system prompt |
+| Assistant | medium | the answer at temperature 0.3, top_p 0.8, top_k 20, min_p 0.05, presence penalty 1.2, repetition penalty 1.05 (loop prevention), plus the Whittle system prompt |
 | Balanced | medium | the card's |
-| Precise | high | the answer at temperature 0.3, top_p 0.8, min_p 0.05, presence penalty 0.5 |
+| Precise | high | the answer at temperature 0.3, top_p 0.8, min_p 0.05, presence penalty 1.0, repetition penalty 1.05 |
 | Creative | off | the answer at temperature 1.0, top_p 0.95, min_p 0.05, presence penalty 0.5 |
 | Code | medium | thinking at temperature 0.6 with no presence penalty; the answer at temperature 0.6, top_p 0.95, min_p 0.05, no presence penalty |
 

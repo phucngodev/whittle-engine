@@ -1684,9 +1684,9 @@ typedef struct {
 
 /* tg_gemv's shape: rows per simdgroup x consecutive 32-input chunks per lane per step, for one
  * activation row (decode, the drafter's heads) and for several (a verify). 1 x 4 and 2 x 1 by
- * default; the M5 decodes with 2 x 4 and the M5 Max with 4 x 1 (wm_tg_shape).
- * WHITTLE_TG_GEMV=R1xCH1,RVxCHV overrides both (each 1-4) for sweeping a new GPU. Any shape
- * gives the same logits: the integer sums are exact in any order. */
+ * default; the M1 family uses 4 x 1 for both, the M5 decodes with 2 x 4 and the M5 Max with
+ * 4 x 1 (wm_tg_shape). WHITTLE_TG_GEMV=R1xCH1,RVxCHV overrides both (each 1-4) for sweeping a
+ * new GPU. Any shape gives the same logits: the integer sums are exact in any order. */
 /* Seconds on the uptime clock, for WHITTLE_TG_TIMING. */
 static inline double wm_now(void) {
     struct timespec ts;
@@ -1696,19 +1696,26 @@ static inline double wm_now(void) {
 
 static void wm_tg_shape(wm_ctx *ctx) {
     ctx->tg_r1 = 1; ctx->tg_ch1 = 4; ctx->tg_rv = 2; ctx->tg_chv = 1;
-    /* Per-GPU one-row (decode) shape where a search over shapes found a better one: the same speed within about 1%
-     * for about 15% less CPU + GPU energy per token over a 1,024-token decode (macmon, mains, the
-     * release file). The several-row (verify) shape stays 2 x 1 everywhere: no other was better with
-     * drafting. GPUs not listed keep 1 x 4. */
+    /* Per-GPU shapes where a search over shapes found a better one. M5/M5 Max: the same speed
+     * within about 1% for about 15% less CPU + GPU energy per token over a 1,024-token decode
+     * (macmon, mains, the release file); their verify shape stays 2 x 1. On the M1 family
+     * (Apple7), 4 rows x 1 chunk keeps four weight rows in flight per lane and shares the
+     * activation planes across them: on an M1 Pro that is ~1.8x faster for plain decode (52 vs
+     * 28.5 tok/s) and ~10% faster with MTP 1 (63 vs 57 tok/s) than 1 x 4; the verify shape (4 x 1)
+     * there gave a smaller ~1-2% (within noise). M2 and later are not swept and keep 1 x 4 and
+     * 2 x 1, as do GPUs not listed. */
     NSString *gpu = ctx->device.name ?: @"";
-    if ([gpu isEqualToString:@"Apple M5 Max"]) {
+    if ([gpu hasPrefix:@"Apple M1"]) {
+        ctx->tg_r1 = 4; ctx->tg_ch1 = 1;
+        ctx->tg_rv = 4; ctx->tg_chv = 1;
+    } else if ([gpu isEqualToString:@"Apple M5 Max"]) {
         ctx->tg_r1 = 4; ctx->tg_ch1 = 1;
     } else if ([gpu isEqualToString:@"Apple M5"]) {
         ctx->tg_r1 = 2; ctx->tg_ch1 = 4;
     }
-    /* WHITTLE_TG_GEMV: unset or "auto" keeps the above; "speed" is 1 x 4 and 2 x 1 on every GPU (the
-     * fastest plain decode, about 1% faster on the M5 and M5 Max for about 15% more energy a token);
-     * R1xCH1,RVxCHV sets both shapes. */
+    /* WHITTLE_TG_GEMV: unset or "auto" keeps the above; "speed" is 1 x 4 and 2 x 1 on every GPU
+     * (about 1% faster on the M5 and M5 Max for about 15% more energy a token; on M1/M2 it is
+     * much slower than their auto shape); R1xCH1,RVxCHV sets both shapes. */
     const char *e = getenv("WHITTLE_TG_GEMV");
     if (e && (!strcmp(e, "auto") || !*e)) e = NULL;
     if (e && !strcmp(e, "speed")) {
@@ -2176,8 +2183,10 @@ static inline int tg_chunk(uint P0, uint N0, uint4 a, uint4 b) {
     return d;
 }
 
-/* tg_chunk with one popcount per plane, for several activation rows, where the GEMV is bound by
- * its arithmetic. P and N are disjoint, so pc(P & M) - pc(N & M) = pc((P & M) | (N & ~M)) - pc(N),
+/* tg_chunk with one popcount per plane, for the GEMV's R rows a simdgroup (R > 1; both the
+ * several-row verify and a one-row decode whose shape puts several output rows in a lane), where
+ * the shared activation planes save work. P and N are disjoint, so pc(P & M) - pc(N & M) =
+ * pc((P & M) | (N & ~M)) - pc(N),
  * and (P & M) | (N & ~M) = N ^ (D & M) with D = P ^ N. The sign swap leaves D as it is, so D is
  * the weights' alone; N's term is the same for every plane and comes out once, times 127 (the
  * planes' weights summed). With A[i] = S ^ M_i, shared by the rows of a simdgroup:
@@ -2247,7 +2256,7 @@ static void tg_gemv(device const uchar *xq, device const uint2 *pn, device const
                 if (m >= a.m) break;
                 device const uint4 *pl = (device const uint4 *)(xq + (ulong)m * a.q_stride + 16);
                 const uint4 p0 = pl[ch * 2], p1 = pl[ch * 2 + 1];
-                if (MR == 1) { /* a decode step streams the weights: the arithmetic is hidden */
+                if (MR == 1 && R == 1) { /* a single row a simdgroup: tg_chunk is fewer ops */
                     for (int r = 0; r < R; r++) acc[r][m] += L[r][j] * tg_chunk(w[r][j].x, w[r][j].y, p0, p1);
                     continue;
                 }
